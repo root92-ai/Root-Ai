@@ -1,0 +1,5 @@
+# 설치: pip install -r requirements.txt
+# opencv-python 은 따로 설치하지 말 것 (mediapipe 가 쓰는 contrib 버전과 cv2 가 충돌함)
+mediapipe==1.2.3
+opencv-contrib-python==5.1.0.95
+numpy==2.5.5
