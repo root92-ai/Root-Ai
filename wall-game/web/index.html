@@ -1,0 +1,381 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>벽 피하기 게임</title>
+<style>
+  :root {
+    --bg: #111;
+    --fg: #fff;
+    --accent: #ffd23f;
+    --good: #3ddc84;
+    --bad: #ff4d4d;
+    --warn: #ffa53d;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; background: var(--bg); color: var(--fg);
+    font-family: -apple-system, BlinkMacSystemFont, "Apple SD Gothic Neo", "Noto Sans KR", sans-serif;
+    overflow: hidden; }
+  canvas#cv { display: block; width: 100vw; height: 100dvh; object-fit: contain; background: #000; }
+  video { position: absolute; width: 1px; height: 1px; opacity: 0; pointer-events: none; }
+
+  .hud { position: fixed; left: 0; right: 0; top: 0; display: flex; justify-content: space-between;
+    align-items: flex-start; padding: 12px 16px; pointer-events: none; gap: 12px; }
+  .hud .box { background: rgba(0,0,0,.55); border-radius: 12px; padding: 8px 14px; font-weight: 700;
+    font-size: clamp(14px, 2.4vw, 22px); line-height: 1.35; }
+  #pose { color: var(--accent); }
+  #lives { letter-spacing: 2px; }
+  #msg { position: fixed; inset: 0; display: flex; align-items: center; justify-content: center;
+    font-size: clamp(40px, 10vw, 110px); font-weight: 900; pointer-events: none;
+    text-shadow: 0 4px 0 #000, 0 0 24px rgba(0,0,0,.8); text-align: center; padding: 0 16px; }
+  #hint { position: fixed; left: 0; right: 0; bottom: 16px; text-align: center; pointer-events: none;
+    font-weight: 700; font-size: clamp(14px, 2.6vw, 22px); color: var(--warn);
+    text-shadow: 0 2px 4px #000; padding: 0 16px; }
+
+  .overlay { position: fixed; inset: 0; display: flex; align-items: center; justify-content: center;
+    background: rgba(0,0,0,.78); padding: 16px; }
+  .overlay[hidden] { display: none; }
+  .card { max-width: 440px; width: 100%; text-align: center; background: #1d1d1d; border-radius: 20px;
+    padding: 28px 22px; box-shadow: 0 10px 40px rgba(0,0,0,.5); }
+  .card h1 { margin: 0 0 8px; font-size: 32px; }
+  .card p { margin: 6px 0; color: #ccc; line-height: 1.55; font-size: 15px; }
+  .card .big { font-size: 44px; font-weight: 900; color: var(--accent); margin: 8px 0; }
+  .card ul { text-align: left; color: #ccc; font-size: 14px; line-height: 1.7; padding-left: 20px; margin: 14px 0; }
+  button { margin-top: 16px; font: inherit; font-size: 20px; font-weight: 800; border: 0; border-radius: 14px;
+    padding: 14px 34px; background: var(--accent); color: #111; cursor: pointer; }
+  button:disabled { opacity: .5; cursor: wait; }
+  .err { color: var(--bad) !important; }
+</style>
+</head>
+<body>
+
+<canvas id="cv" width="1280" height="720"></canvas>
+<video id="video" playsinline muted></video>
+
+<div class="hud">
+  <div class="box"><div id="score">점수 0</div><div id="lives"></div></div>
+  <div class="box" id="pose" hidden></div>
+  <div class="box" id="timer" hidden></div>
+</div>
+<div id="msg"></div>
+<div id="hint"></div>
+
+<div class="overlay" id="startScreen">
+  <div class="card">
+    <h1>🧱 벽 피하기</h1>
+    <p>벽에 뚫린 구멍 모양대로 몸을 맞춰서 통과하세요!</p>
+    <ul>
+      <li>카메라에서 2~3m 떨어져 <b>무릎까지</b> 보이게 서 주세요</li>
+      <li>관절 점이 <span style="color:var(--good)">초록</span>이면 구멍 안, <span style="color:var(--bad)">빨강</span>이면 밖</li>
+      <li>팔 모양까지 정확히 맞춰야 통과 · 목숨은 3개</li>
+      <li>영상은 이 브라우저 안에서만 처리되고 어디에도 전송되지 않아요</li>
+    </ul>
+    <button id="startBtn">카메라 켜고 시작</button>
+    <p id="startMsg"></p>
+  </div>
+</div>
+
+<div class="overlay" id="overScreen" hidden>
+  <div class="card">
+    <h1>게임 오버</h1>
+    <div class="big" id="finalScore">0</div>
+    <p id="bestScore"></p>
+    <button id="retryBtn">다시 하기</button>
+  </div>
+</div>
+
+<script type="module">
+import { PoseLandmarker, FilesetResolver } from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/vision_bundle.mjs";
+
+// ── 게임 설정 (파이썬 step3.py 와 같은 값) ──
+const WALL_TIME_START = 6.0;   // 첫 벽이 다가오는 시간(초)
+const WALL_TIME_MIN = 3.0;
+const SPEED_UP = 0.3;
+const PASS_RATIO = 0.8;
+const HOLE_THICK = 0.07;       // 구멍 굵기 (기준 화면 너비 대비)
+const RESULT_TIME = 1.5;
+const COUNTDOWN = 3;
+const MAX_LIVES = 3;
+
+const WASM_URL = "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm";
+const MODEL_URL = "https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_lite/float16/1/pose_landmarker_lite.task";
+
+// ── 관절 번호 ──
+const BODY_JOINTS = [0, 11, 12, 23, 24, 25, 26];  // 머리·어깨·엉덩이·무릎
+const ARM_JOINTS = [13, 14, 15, 16];              // 팔꿈치·손목 (전부 팔 구멍 안에 있어야 통과)
+const CHECK_JOINTS = [...BODY_JOINTS, ...ARM_JOINTS];
+
+// ── 구멍 모양 (거울 화면 기준 비율 좌표, 16:9 기준) ──
+const BASE_BODY = {
+  head: [0.50, 0.20],
+  sh_L: [0.43, 0.35], sh_R: [0.57, 0.35],
+  hip_L: [0.46, 0.62], hip_R: [0.54, 0.62],
+  knee_L: [0.46, 0.80], knee_R: [0.54, 0.80],
+};
+const POSES = {
+  "T자 포즈":   { el_L: [0.30, 0.35], wr_L: [0.17, 0.35], el_R: [0.70, 0.35], wr_R: [0.83, 0.35] },
+  "만세":       { el_L: [0.38, 0.22], wr_L: [0.35, 0.08], el_R: [0.62, 0.22], wr_R: [0.65, 0.08] },
+  "한 팔 들기": { el_L: [0.37, 0.22], wr_L: [0.34, 0.08], el_R: [0.60, 0.48], wr_R: [0.61, 0.60] },
+  "허리에 손":  { el_L: [0.34, 0.48], wr_L: [0.44, 0.60], el_R: [0.66, 0.48], wr_R: [0.56, 0.60] },
+};
+const BONES = [
+  ["sh_L", "sh_R"], ["hip_L", "hip_R"], ["sh_L", "hip_L"], ["sh_R", "hip_R"],
+  ["sh_L", "el_L"], ["el_L", "wr_L"], ["sh_R", "el_R"], ["el_R", "wr_R"],
+  ["hip_L", "knee_L"], ["hip_R", "knee_R"],
+];
+const ARM_BONES = [["sh_L", "el_L"], ["el_L", "wr_L"], ["sh_R", "el_R"], ["el_R", "wr_R"]];
+
+// ── 화면 ──
+const $ = (id) => document.getElementById(id);
+const video = $("video"), cv = $("cv"), ctx = cv.getContext("2d");
+const wallCv = document.createElement("canvas"), wctx = wallCv.getContext("2d");
+const brickCv = document.createElement("canvas");
+let W = 1280, H = 720, S = 1;   // S: 16:9 기준(1280x720) 대비 배율 → 세로 화면에서도 모양이 안 찌그러짐
+
+function resize(w, h) {
+  W = cv.width = wallCv.width = brickCv.width = w;
+  H = cv.height = wallCv.height = brickCv.height = h;
+  S = Math.min(W / 1280, H / 720);
+  // 벽돌 무늬는 크기가 바뀔 때 한 번만 그려 둠
+  const b = brickCv.getContext("2d");
+  b.fillStyle = "#a0583c"; b.fillRect(0, 0, W, H);
+  b.strokeStyle = "rgba(60,25,15,.55)"; b.lineWidth = Math.max(2, 3 * S);
+  const bh = 48 * S, bw = 110 * S;
+  for (let y = 0, row = 0; y < H; y += bh, row++) {
+    b.beginPath(); b.moveTo(0, y); b.lineTo(W, y); b.stroke();
+    for (let x = (row % 2) * bw / 2; x < W; x += bw) {
+      b.beginPath(); b.moveTo(x, y); b.lineTo(x, y + bh); b.stroke();
+    }
+  }
+}
+
+// 비율 좌표 → 픽셀 (화면 가운데 기준으로 scale 만큼 키움 = 벽이 다가오는 효과)
+function toPx([x, y], scale) {
+  return [W / 2 + (x - 0.5) * 1280 * S * scale, H / 2 + (y - 0.5) * 720 * S * scale];
+}
+const thickAt = (scale) => HOLE_THICK * 1280 * S * scale;
+const poseOf = (name) => ({ ...BASE_BODY, ...POSES[name] });
+
+// 구멍 모양 그리기 (extra 만큼 두껍게 → 테두리용)
+function drawShape(g, pose, scale, extra) {
+  const t = thickAt(scale), P = (n) => toPx(pose[n], scale);
+  g.lineCap = "round"; g.lineJoin = "round";
+  g.lineWidth = t + extra; g.beginPath();
+  for (const [a, b] of BONES) { g.moveTo(...P(a)); g.lineTo(...P(b)); }
+  g.stroke();
+  const h = P("head");
+  g.lineWidth = t / 2 + extra; g.beginPath();
+  g.moveTo(...h); g.lineTo(...P("sh_L")); g.moveTo(...h); g.lineTo(...P("sh_R"));
+  g.stroke();
+  g.beginPath(); g.arc(h[0], h[1], 0.9 * t + extra / 2, 0, Math.PI * 2); g.fill();
+}
+
+function drawWall(pose, progress) {
+  const scale = 0.3 + 0.7 * progress;
+  wctx.globalCompositeOperation = "source-over";
+  wctx.clearRect(0, 0, W, H);
+  wctx.drawImage(brickCv, 0, 0);
+  wctx.strokeStyle = wctx.fillStyle = "#fff";
+  drawShape(wctx, pose, scale, 8 * S);                 // 흰 테두리
+  wctx.globalCompositeOperation = "destination-out";   // 구멍 뚫기
+  wctx.strokeStyle = wctx.fillStyle = "#000";
+  drawShape(wctx, pose, scale, 0);
+  ctx.globalAlpha = 0.35 + 0.45 * progress;            // 가까울수록 진하게
+  ctx.drawImage(wallCv, 0, 0);
+  ctx.globalAlpha = 1;
+}
+
+// 점과 선분 사이 거리
+function distSeg(px, py, [ax, ay], [bx, by]) {
+  const dx = bx - ax, dy = by - ay, L = dx * dx + dy * dy;
+  const t = L ? Math.max(0, Math.min(1, ((px - ax) * dx + (py - ay) * dy) / L)) : 0;
+  return Math.hypot(px - ax - t * dx, py - ay - t * dy);
+}
+function inHole(x, y, pose) {          // 최종 크기 구멍 전체
+  const t = thickAt(1), P = (n) => toPx(pose[n], 1), h = P("head");
+  return BONES.some(([a, b]) => distSeg(x, y, P(a), P(b)) <= t / 2)
+    || Math.hypot(x - h[0], y - h[1]) <= 0.9 * t
+    || distSeg(x, y, h, P("sh_L")) <= t / 4 || distSeg(x, y, h, P("sh_R")) <= t / 4;
+}
+function inArm(x, y, pose) {           // 팔 부분 구멍만
+  const t = thickAt(1), P = (n) => toPx(pose[n], 1);
+  return ARM_BONES.some(([a, b]) => distSeg(x, y, P(a), P(b)) <= t / 2);
+}
+
+// 관절마다 { x, y, inside } — 안 보이면 null (= 실패로 침)
+function checkJoints(lms, pose) {
+  const out = {};
+  for (const i of CHECK_JOINTS) {
+    const lm = lms && lms[i];
+    if (!lm || (lm.visibility ?? 1) < 0.5) { out[i] = null; continue; }
+    const x = (1 - lm.x) * W, y = lm.y * H;   // 거울 모드라 x 뒤집기
+    const inside = ARM_JOINTS.includes(i) ? inArm(x, y, pose) : inHole(x, y, pose);
+    out[i] = { x, y, inside };
+  }
+  return out;
+}
+function judge(joints) {
+  const ok = CHECK_JOINTS.map((i) => !!(joints[i] && joints[i].inside));
+  const ratio = ok.filter(Boolean).length / CHECK_JOINTS.length;
+  const armsOk = ARM_JOINTS.every((i) => joints[i] && joints[i].inside);
+  return { passed: ratio >= PASS_RATIO && armsOk, ratio, armsOk };
+}
+
+// ── 최고 점수 (이 브라우저에만 저장) ──
+function loadBest() { try { return +localStorage.getItem("wallgame-best") || 0; } catch { return 0; } }
+function saveBest(v) { try { localStorage.setItem("wallgame-best", String(v)); } catch {} }
+
+// ── 게임 상태 ──
+let landmarker = null, landmarks = null, lastVideoTime = -1, lastTs = 0;
+let state = "start";   // start → countdown → play ⇄ result → over
+let score, walls, lives, wallTime, poseName, wallStart, resultUntil, countdownEnd, resultText, resultColor;
+
+function newGame() {
+  score = 0; walls = 0; lives = MAX_LIVES; wallTime = WALL_TIME_START;
+  poseName = null;
+  state = "countdown"; countdownEnd = now() + COUNTDOWN;
+  $("overScreen").hidden = true;
+}
+function nextWall() {
+  const names = Object.keys(POSES).filter((n) => n !== poseName);
+  poseName = names[Math.floor(Math.random() * names.length)];
+  wallStart = now(); state = "play";
+}
+const now = () => performance.now() / 1000;
+
+function loop() {
+  requestAnimationFrame(loop);
+  if (video.readyState < 2) return;
+  if (video.videoWidth && (video.videoWidth !== W || video.videoHeight !== H)) {
+    resize(video.videoWidth, video.videoHeight);   // 폰 회전 등
+  }
+
+  // AI 관절 인식 (새 영상 프레임일 때만, 타임스탬프는 항상 증가해야 함)
+  if (video.currentTime !== lastVideoTime) {
+    lastVideoTime = video.currentTime;
+    lastTs = Math.max(Math.round(performance.now()), lastTs + 1);
+    const r = landmarker.detectForVideo(video, lastTs);
+    landmarks = r.landmarks && r.landmarks[0] ? r.landmarks[0] : null;
+  }
+
+  // 거울 모드로 영상 그리기
+  ctx.save(); ctx.translate(W, 0); ctx.scale(-1, 1);
+  ctx.drawImage(video, 0, 0, W, H);
+  ctx.restore();
+
+  const t = now();
+  let msg = "", msgColor = "#fff";
+
+  if (state === "countdown") {
+    const left = Math.ceil(countdownEnd - t);
+    msg = left > 0 ? String(left) : "시작!";
+    if (t >= countdownEnd) nextWall();
+  }
+
+  let joints = null;
+  if (state === "play" || state === "result") {
+    const pose = poseOf(poseName);
+    const progress = state === "play" ? Math.min((t - wallStart) / wallTime, 1) : 1;
+    drawWall(pose, progress);
+    joints = checkJoints(landmarks, pose);
+
+    if (state === "play" && progress >= 1) {
+      walls++;
+      const { passed, ratio, armsOk } = judge(joints);
+      if (passed) {
+        score++; wallTime = Math.max(wallTime - SPEED_UP, WALL_TIME_MIN);
+        resultText = `통과! ${Math.round(ratio * 100)}%`; resultColor = "var(--good)";
+      } else {
+        lives--;
+        resultText = armsOk ? `쾅! ${Math.round(ratio * 100)}%` : "쾅! 팔 모양 확인";
+        resultColor = "var(--bad)";
+      }
+      state = "result"; resultUntil = t + RESULT_TIME;
+    } else if (state === "result" && t >= resultUntil) {
+      if (lives <= 0) gameOver(); else nextWall();
+    }
+
+    if (state === "result") { msg = resultText; msgColor = resultColor; }
+    $("timer").textContent = state === "play" ? `${(wallTime * (1 - progress)).toFixed(1)}초` : "";
+  }
+
+  // 관절 점: 구멍 안이면 초록, 밖이면 빨강 (카운트다운 중엔 흰색)
+  const dots = joints || checkJoints(landmarks, poseOf("T자 포즈"));
+  for (const i of CHECK_JOINTS) {
+    const j = dots[i]; if (!j) continue;
+    ctx.beginPath(); ctx.arc(j.x, j.y, 9 * Math.max(S, 0.6), 0, Math.PI * 2);
+    ctx.fillStyle = joints ? (j.inside ? "#3ddc84" : "#ff4d4d") : "#fff";
+    ctx.fill(); ctx.lineWidth = 2; ctx.strokeStyle = "#000"; ctx.stroke();
+  }
+
+  // HUD
+  $("score").textContent = `점수 ${score} / ${walls}`;
+  $("lives").textContent = "❤️".repeat(Math.max(lives, 0)) + "🖤".repeat(MAX_LIVES - Math.max(lives, 0));
+  $("pose").hidden = $("timer").hidden = !(state === "play" || state === "result");
+  $("pose").textContent = poseName || "";
+  $("msg").textContent = msg; $("msg").style.color = msgColor;
+  const visible = CHECK_JOINTS.every((i) => dots[i]);
+  $("hint").textContent = state === "over" ? "" :
+    !landmarks ? "사람이 안 보여요 — 카메라 앞에 서 주세요" :
+    !visible ? "조금 뒤로 물러나서 무릎까지 보이게 해 주세요" : "";
+}
+
+function gameOver() {
+  state = "over";
+  const best = Math.max(loadBest(), score); saveBest(best);
+  $("finalScore").textContent = `${score}점`;
+  $("bestScore").textContent = `최고 기록 ${best}점 · 벽 ${walls}개`;
+  $("overScreen").hidden = false;
+}
+
+// 다른 탭에 갔다 오면 타이머가 그만큼 밀리게 (돌아오자마자 판정되는 것 방지)
+let hiddenAt = 0;
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) { hiddenAt = now(); return; }
+  const d = now() - hiddenAt;
+  if (wallStart) wallStart += d;
+  if (resultUntil) resultUntil += d;
+  if (countdownEnd) countdownEnd += d;
+});
+
+// ── 시작 ──
+async function createLandmarker() {
+  const files = await FilesetResolver.forVisionTasks(WASM_URL);
+  const opts = (delegate) => ({
+    baseOptions: { modelAssetPath: MODEL_URL, delegate },
+    runningMode: "VIDEO", numPoses: 1,
+  });
+  try { return await PoseLandmarker.createFromOptions(files, opts("GPU")); }
+  catch { return await PoseLandmarker.createFromOptions(files, opts("CPU")); }
+}
+
+$("startBtn").addEventListener("click", async () => {
+  const btn = $("startBtn"), m = $("startMsg");
+  btn.disabled = true; m.className = ""; m.textContent = "카메라와 AI 모델을 준비하는 중…";
+  try {
+    const [stream, lm] = await Promise.all([
+      navigator.mediaDevices.getUserMedia({
+        video: { facingMode: "user", width: { ideal: 1280 }, height: { ideal: 720 } }, audio: false,
+      }),
+      createLandmarker(),
+    ]);
+    landmarker = lm;
+    video.srcObject = stream;
+    await video.play();
+    resize(video.videoWidth || 1280, video.videoHeight || 720);
+    $("startScreen").hidden = true;
+    newGame();
+    requestAnimationFrame(loop);
+  } catch (e) {
+    console.error(e);
+    btn.disabled = false; m.className = "err";
+    m.textContent = e && e.name === "NotAllowedError"
+      ? "카메라 권한이 거부됐어요. 주소창 옆 카메라 아이콘에서 허용해 주세요."
+      : "시작하지 못했어요: " + (e && e.message ? e.message : e);
+  }
+});
+$("retryBtn").addEventListener("click", newGame);
+</script>
+</body>
+</html>
